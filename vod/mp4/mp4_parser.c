@@ -55,9 +55,20 @@
 #define OPUS_EXTRA_DATA_MAGIC "OpusHead"
 
 // typedefs
+// key frames of a video track that is not part of the request, used to align the clip start of the
+// other tracks to the same key frame as the video track
+typedef struct {
+	atom_info_t stts;
+	atom_info_t stss;
+	uint32_t timescale;
+	int64_t empty_duration;
+	int64_t start_time;
+} mp4_key_frames_ref_t;
+
 typedef struct {
 	media_base_metadata_t base; // tracks array is of mp4_track_base_metadata_t
 	uint32_t mvhd_timescale;
+	mp4_key_frames_ref_t key_frames_ref;
 } mp4_base_metadata_t;
 
 // trak atom parsing
@@ -2822,6 +2833,45 @@ mp4_parser_parse_mvhd_atom(process_moov_context_t* context, atom_info_t* atom_in
 	return VOD_OK;
 }
 
+// saves the key frames of the first video track that is skipped by the request (e.g. a request
+// for an audio rendition), so that the clip start of the requested tracks can be aligned to them
+static vod_status_t
+mp4_parser_save_key_frames_ref(
+	process_moov_context_t* context,
+	trak_atom_infos_t* trak_atom_infos,
+	metadata_parse_context_t* metadata_parse_context
+) {
+	mp4_key_frames_ref_t* ref = &context->result->key_frames_ref;
+	vod_status_t rc;
+
+	if (metadata_parse_context->media_info.media_type != MEDIA_TYPE_VIDEO
+	    || context->parse_params.clip_from == 0
+	    || trak_atom_infos->stss.size == 0
+	    || ref->stss.size != 0) {
+		return VOD_OK;
+	}
+
+	rc = mp4_parser_parse_mdhd_atom(&trak_atom_infos->mdhd, metadata_parse_context);
+	if (rc != VOD_OK) {
+		return rc;
+	}
+
+	if ((context->parse_params.parse_type & PARSE_FLAG_EDIT_LIST) != 0) {
+		rc = mp4_parser_parse_elst_atom(&trak_atom_infos->elst, metadata_parse_context);
+		if (rc != VOD_OK) {
+			return rc;
+		}
+	}
+
+	ref->stts = trak_atom_infos->stts;
+	ref->stss = trak_atom_infos->stss;
+	ref->timescale = metadata_parse_context->media_info.timescale;
+	ref->empty_duration = metadata_parse_context->media_info.empty_duration;
+	ref->start_time = metadata_parse_context->media_info.start_time;
+
+	return VOD_OK;
+}
+
 static vod_status_t
 mp4_parser_process_moov_atom_callback(void* ctx, atom_info_t* atom_info) {
 	process_moov_context_t* context = (process_moov_context_t*)ctx;
@@ -2992,7 +3042,7 @@ mp4_parser_process_moov_atom_callback(void* ctx, atom_info_t* atom_info) {
 			metadata_parse_context.media_info.codec_id,
 			metadata_parse_context.parse_params.codecs_mask
 		);
-		return VOD_OK;
+		return mp4_parser_save_key_frames_ref(context, &trak_atom_infos, &metadata_parse_context);
 	}
 
 	// make sure we got the extra data
@@ -3035,7 +3085,7 @@ mp4_parser_process_moov_atom_callback(void* ctx, atom_info_t* atom_info) {
 	if (!vod_is_bit_set(
 			context->parse_params.required_tracks_mask[metadata_parse_context.media_info.media_type], track_index
 		)) {
-		return VOD_OK;
+		return mp4_parser_save_key_frames_ref(context, &trak_atom_infos, &metadata_parse_context);
 	}
 
 	// filter by language
@@ -3340,6 +3390,114 @@ mp4_parser_compare_tracks(const void* s1, const void* s2) {
 	return track1->track_index - track2->track_index;
 }
 
+// moves clip_from to the first key frame of the reference video track at or after it, the same way
+// mp4_parser_parse_stts_atom does when the video track is part of the request
+static vod_status_t
+mp4_parser_align_clip_from_to_key_frame(
+	request_context_t* request_context, mp4_key_frames_ref_t* ref, uint32_t mvhd_timescale, uint32_t* clip_from_millis
+) {
+	const stts_entry_t* last_entry;
+	const stts_entry_t* cur_entry;
+	const uint32_t* stss_start_pos;
+	uint32_t timescale = ref->timescale;
+	uint32_t stss_entries;
+	uint32_t stts_entries;
+	uint32_t sample_duration;
+	uint32_t sample_count;
+	uint32_t frame_index = 0;
+	uint32_t key_frame_index;
+	uint32_t key_frame_stss_index;
+	uint64_t clip_from;
+	uint64_t accum_duration;
+	uint64_t next_accum_duration;
+	int64_t empty_duration;
+	vod_status_t rc;
+
+	rc = mp4_parser_validate_stts_data(request_context, &ref->stts, &stts_entries);
+	if (rc != VOD_OK) {
+		return rc;
+	}
+
+	rc = mp4_parser_validate_stss_atom(request_context, &ref->stss, &stss_entries);
+	if (rc != VOD_OK) {
+		return rc;
+	}
+
+	stss_start_pos = (const uint32_t*)(ref->stss.ptr + sizeof(stss_atom_t));
+
+	empty_duration = rescale_time_neg(ref->empty_duration, mvhd_timescale, timescale);
+	if (empty_duration > ref->start_time) {
+		accum_duration = empty_duration - ref->start_time;
+	} else {
+		accum_duration = 0;
+	}
+
+	clip_from = ((uint64_t)*clip_from_millis * timescale) / 1000;
+
+	// find the stts entry containing the clip position
+	cur_entry = (const stts_entry_t*)(ref->stts.ptr + sizeof(stts_atom_t));
+	last_entry = cur_entry + stts_entries;
+	for (;; cur_entry++) {
+		if (cur_entry >= last_entry) {
+			return VOD_OK; // clip position is after the end of the video track
+		}
+
+		sample_duration = parse_be32(cur_entry->duration);
+		sample_count = parse_be32(cur_entry->count);
+		next_accum_duration = accum_duration + (uint64_t)sample_duration * sample_count;
+		if (clip_from + sample_duration <= next_accum_duration) {
+			break;
+		}
+
+		frame_index += sample_count;
+		accum_duration = next_accum_duration;
+	}
+
+	// find the first key frame after the clip position
+	key_frame_stss_index = mp4_parser_find_stss_entry(
+		clip_from > accum_duration
+			? frame_index + (uint32_t)vod_div_ceil(clip_from - accum_duration, sample_duration)
+			: frame_index,
+		stss_start_pos,
+		stss_entries
+	);
+	if (key_frame_stss_index >= stss_entries) {
+		return VOD_OK; // no key frame after the clip position
+	}
+
+	key_frame_index = parse_be32(stss_start_pos + key_frame_stss_index) - 1;
+
+	// skip to the stts entry containing the key frame
+	while (key_frame_index >= frame_index + sample_count) {
+		frame_index += sample_count;
+		accum_duration = next_accum_duration;
+
+		cur_entry++;
+		if (cur_entry >= last_entry) {
+			return VOD_OK; // key frame is after the end of the stts atom
+		}
+
+		sample_duration = parse_be32(cur_entry->duration);
+		sample_count = parse_be32(cur_entry->count);
+		next_accum_duration = accum_duration + (uint64_t)sample_duration * sample_count;
+	}
+
+	accum_duration += (uint64_t)(key_frame_index - frame_index) * sample_duration;
+
+	vod_log_debug2(
+		VOD_LOG_DEBUG_LEVEL,
+		request_context->log,
+		0,
+		"mp4_parser_align_clip_from_to_key_frame: clip from %uD aligned to %uL",
+		*clip_from_millis,
+		(accum_duration * 1000) / timescale
+	);
+
+	*clip_from_millis = (accum_duration * 1000) / timescale;
+
+	return VOD_OK;
+}
+
 vod_status_t
 mp4_parser_parse_frames(
 	request_context_t* request_context,
@@ -3366,6 +3524,7 @@ mp4_parser_parse_frames(
 	vod_status_t rc;
 	vod_array_t tracks;
 	uint64_t last_offset;
+	uint64_t clip_end;
 	uint32_t media_type;
 
 	if (vod_array_init(&tracks, request_context->pool, 2, sizeof(media_track_t)) != VOD_OK) {
@@ -3392,6 +3551,39 @@ mp4_parser_parse_frames(
 	context.parse_params = *parse_params;
 	context.clip_from = rescale_time(parse_params->clip_from, 1000, parse_params->range->timescale);
 	context.mvhd_timescale = metadata->mvhd_timescale;
+
+	// when the video track is not part of the request (e.g. a demuxed audio rendition), align the clip
+	// start to its key frames, as the video track would have done, to keep the renditions in sync
+	if (segmenter->align_to_key_frames
+	    && context.parse_params.clip_from > 0
+	    && metadata->key_frames_ref.stss.size != 0
+	    && (first_track >= last_track || first_track->media_info.media_type != MEDIA_TYPE_VIDEO)) {
+		rc = mp4_parser_align_clip_from_to_key_frame(
+			request_context,
+			&metadata->key_frames_ref,
+			metadata->mvhd_timescale,
+			&context.parse_params.clip_from
+		);
+		if (rc != VOD_OK) {
+			return rc;
+		}
+
+		// segment boundaries are relative to the aligned clip start, as with the video track
+		context.clip_from =
+			rescale_time(context.parse_params.clip_from, 1000, parse_params->range->timescale);
+
+		// the clip end does not move, cap the range to it, as with the video track
+		if (context.parse_params.clip_to != UINT_MAX) {
+			clip_end = rescale_time(
+				context.parse_params.clip_to - context.parse_params.clip_from,
+				1000,
+				parse_params->range->timescale
+			);
+			if (parse_params->range->end > clip_end) {
+				parse_params->range->end = clip_end;
+			}
+		}
+	}
 
 	source = parse_params->source;
 
